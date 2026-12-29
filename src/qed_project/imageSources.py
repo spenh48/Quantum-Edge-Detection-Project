@@ -1,0 +1,219 @@
+"""Pluggable image source interfaces for 2D, 3D, and live CV inputs.
+
+All sources yield standardized ImageFrame objects so downstream quantum
+pipelines never depend on how or where frames are acquired.
+"""
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from io import BytesIO
+from itertools import islice
+from typing import Any, Literal
+
+import numpy as np
+import requests
+from PIL import Image
+
+FrameLayout = Literal["HW", "HWC", "DHW", "DHWC"]
+
+
+@dataclass(frozen=True)
+class ImageFrame:
+    """Standardized frame container shared across static, 3D, and live sources.
+
+    Attributes:
+        data:      NumPy array matching `layout` (e.g., uint8 RGB in HWC).
+        layout:    Explicit axis order so (H, W, 3) color and (D, H, W) 3D
+                   volumes are never ambiguous.
+        source_id: Identifier such as dataset row, URL, filename, or timestamp.
+        metadata:  Arbitrary labels, original resolution, or sensor metadata.
+    """
+
+    data: np.ndarray
+    layout: FrameLayout
+    source_id: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_3d(self) -> bool:
+        return self.layout in ("DHW", "DHWC")
+
+    @property
+    def is_color(self) -> bool:
+        return self.layout in ("HWC", "DHWC")
+
+
+class ImageSource(ABC):
+    """Abstract base class for any swappable image or sensor stream."""
+
+    @abstractmethod
+    def frames(self) -> Iterator[ImageFrame]:
+        """Yield ImageFrame objects sequentially."""
+
+    def __iter__(self) -> Iterator[ImageFrame]:
+        return self.frames()
+
+    def take(self, count: int) -> list[ImageFrame]:
+        """Fetch up to `count` frames from this source."""
+        return list(islice(self.frames(), count))
+
+    def first(self) -> ImageFrame:
+        """Fetch the first available frame from this source."""
+        items = self.take(1)
+        if not items:
+            raise StopIteration("ImageSource yielded no frames.")
+        return items[0]
+
+    def close(self) -> None:
+        """Release underlying connections or hardware handles (override if needed)."""
+
+    def __enter__(self) -> "ImageSource":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+
+class HuggingFaceImageSource(ImageSource):
+    """Stream 2D color images from any public Hugging Face image dataset.
+
+    Uses the public Dataset Viewer /rows endpoint (requests + Pillow only).
+    """
+
+    API_URL = "https://datasets-server.huggingface.co/rows"
+    MAX_PAGE_SIZE = 100
+
+    def __init__(
+        self,
+        dataset: str = "uoft-cs/cifar100",
+        config: str = "cifar100",
+        split: str = "train",
+        offset: int = 0,
+        limit: int = 5,
+        image_column: str | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.dataset = dataset
+        self.config = config
+        self.split = split
+        self.offset = offset
+        self.limit = limit
+        self.image_column = image_column
+        self.timeout = timeout
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "qed-project/0.1"})
+
+    def _detect_image_column(self, features: list[dict[str, Any]]) -> str:
+        if self.image_column is not None:
+            return self.image_column
+        for feat in features:
+            ftype = feat.get("type")
+            if isinstance(ftype, dict) and ftype.get("_type") == "Image":
+                return str(feat["name"])
+        raise ValueError(
+            f"No Image column found in {self.dataset}; specify image_column explicitly."
+        )
+
+    def frames(self) -> Iterator[ImageFrame]:
+        remaining = self.limit
+        current_offset = self.offset
+
+        while remaining > 0:
+            batch_size = min(remaining, self.MAX_PAGE_SIZE)
+            resp = self._session.get(
+                self.API_URL,
+                params={
+                    "dataset": self.dataset,
+                    "config": self.config,
+                    "split": self.split,
+                    "offset": current_offset,
+                    "length": batch_size,
+                },
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+
+            rows = payload.get("rows", [])
+            if not rows:
+                break
+
+            img_col = self._detect_image_column(payload.get("features", []))
+
+            for item in rows:
+                row_idx = item["row_idx"]
+                row = item["row"]
+                img_meta = row[img_col]
+                img_resp = self._session.get(img_meta["src"], timeout=self.timeout)
+                img_resp.raise_for_status()
+
+                pil_img = Image.open(BytesIO(img_resp.content)).convert("RGB")
+                arr = np.asarray(pil_img, dtype=np.uint8)
+                extra_meta = {k: v for k, v in row.items() if k != img_col}
+                extra_meta["original_shape"] = arr.shape
+
+                yield ImageFrame(
+                    data=arr,
+                    layout="HWC",
+                    source_id=f"{self.dataset}[{self.split}:{row_idx}]",
+                    metadata=extra_meta,
+                )
+
+            fetched = len(rows)
+            remaining -= fetched
+            current_offset += fetched
+            if fetched < batch_size:
+                break
+
+    def close(self) -> None:
+        self._session.close()
+
+
+class URLImageSource(ImageSource):
+    """Fetch 2D color images from a list of direct HTTP/HTTPS URLs."""
+
+    def __init__(self, urls: Sequence[str], timeout: float = 20.0) -> None:
+        self.urls = list(urls)
+        self.timeout = timeout
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "qed-project/0.1"})
+
+    def frames(self) -> Iterator[ImageFrame]:
+        for url in self.urls:
+            resp = self._session.get(url, timeout=self.timeout)
+            resp.raise_for_status()
+            pil_img = Image.open(BytesIO(resp.content)).convert("RGB")
+            arr = np.asarray(pil_img, dtype=np.uint8)
+            yield ImageFrame(
+                data=arr,
+                layout="HWC",
+                source_id=url,
+                metadata={"original_shape": arr.shape},
+            )
+
+    def close(self) -> None:
+        self._session.close()
+
+
+class ArrayImageSource(ImageSource):
+    """Wrap in-memory NumPy arrays (2D, RGB, or 3D) behind the ImageSource API."""
+
+    def __init__(
+        self,
+        arrays: Sequence[np.ndarray],
+        layout: FrameLayout = "HWC",
+        prefix: str = "array",
+    ) -> None:
+        self.arrays = [np.asarray(a) for a in arrays]
+        self.layout = layout
+        self.prefix = prefix
+
+    def frames(self) -> Iterator[ImageFrame]:
+        for idx, arr in enumerate(self.arrays):
+            yield ImageFrame(
+                data=arr,
+                layout=self.layout,
+                source_id=f"{self.prefix}:{idx}",
+                metadata={"original_shape": arr.shape},
+            )
