@@ -31,6 +31,7 @@ def build_full_edge_detection_circuit(
     threshold: int,
     num_intensity_bits: int | None = None,
     measure: bool = True,
+    compressed: bool = True,
 ) -> QuantumCircuit:
     """Build the unified Steps 1–7 2D quantum edge detection circuit (Fig. 3).
 
@@ -62,7 +63,7 @@ def build_full_edge_detection_circuit(
     else:
         qc = QuantumCircuit(*qregs, name="QED_2D")
 
-    neqr_gate = build_neqr_oracle(arr, q).to_gate(label="NEQR")
+    neqr_gate = build_neqr_oracle(arr, q, compressed=compressed).to_gate(label="NEQR")
     neqr_inv_gate = neqr_gate.inverse()
     neqr_inv_gate.label = "NEQR†"
     abs_diff_gate = build_abs_diff_circuit(q).to_gate(label="AbsDiff")
@@ -90,7 +91,7 @@ def build_full_edge_detection_circuit(
 
     # Step 4: Direction-aware edge shifting along X (with I1 re-encoding for Step 6)
     shift_x_gate = build_edge_shift_circuit(
-        arr, direction="x", num_intensity_bits=q, reencode_intensity=True
+        arr, direction="x", num_intensity_bits=q, reencode_intensity=True, compressed=compressed
     ).to_gate(label="Shift_X")
     qc.append(shift_x_gate, [*x_reg, *y_reg, *i1, sign_x[0], a1[0]])
     qc.barrier()
@@ -155,6 +156,7 @@ def run_quantum_edge_detection(
     shots: int = 16384,
     min_counts: int = 1,
     seed: int | None = 42,
+    compressed: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, QuantumCircuit]:
     """Run the full unified Steps 1–7 circuit on AerSimulator.
 
@@ -165,7 +167,7 @@ def run_quantum_edge_detection(
     """
     arr = np.asarray(image)
     qc = build_full_edge_detection_circuit(
-        arr, threshold=threshold, num_intensity_bits=num_intensity_bits, measure=True
+        arr, threshold=threshold, num_intensity_bits=num_intensity_bits, measure=True, compressed=compressed
     )
     count_map = _sample_edge_counts(qc, arr.shape, shots=shots, seed=seed)
     edge_map = (count_map >= min_counts).astype(int)
@@ -179,6 +181,7 @@ def run_axis_separated_edge_detection(
     shots: int = 16384,
     min_counts: int = 1,
     seed: int | None = 42,
+    compressed: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run X and Y edge circuits separately and combine via classical OR.
 
@@ -196,6 +199,7 @@ def run_axis_separated_edge_detection(
             direction=direction,
             num_intensity_bits=q,
             reencode_intensity=False,
+            compressed=compressed,
         )
         c_x = ClassicalRegister(nx, "cx")
         c_y = ClassicalRegister(ny, "cy")

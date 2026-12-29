@@ -1,9 +1,11 @@
 """2D color image preprocessing and quantum edge detection runner.
 
 Connects any ImageSource yielding 2D frames to the NEQR quantum edge detector
-via either per-channel RGB-OR or Rec. 709 luminance projection.
+via single-pass or overlapping-tile execution, supporting per-channel RGB-OR
+and Rec. 709 luminance projection.
 """
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import islice
@@ -13,7 +15,6 @@ import numpy as np
 from PIL import Image
 
 from qed_project.imageSources import ImageFrame, ImageSource
-
 from qed_project.pipeline import (
     classical_reference_edges,
     run_axis_separated_edge_detection,
@@ -28,7 +29,7 @@ BackendMode = Literal["axis_separated", "unified"]
 class ColorEdgeConfig:
     """Configuration for preprocessing and running 2D quantum edge detection."""
 
-    size: tuple[int, int] = (16, 16)  # (height, width), each must be a power of 2
+    size: tuple[int, int] = (16, 16)
     num_intensity_bits: int = 2
     threshold: int = 0
     color_mode: ColorMode = "rgb_or"
@@ -36,6 +37,9 @@ class ColorEdgeConfig:
     shots: int = 16384
     min_counts: int = 1
     seed: int | None = 42
+    contrast_stretch: bool = True
+    tile_size: int | None = None      # Set e.g. 16 to tile larger images seamlessly
+    skip_flat_tiles: bool = True      # Exact shortcut: skip tiles with max - min <= T
 
 
 @dataclass(frozen=True)
@@ -50,34 +54,46 @@ class ColorEdgeResult:
     reference_edges: np.ndarray
 
 
-def _validate_power_of_two_size(size: tuple[int, int]) -> None:
-    height, width = size
-    for dim_name, dim in (("height", height), ("width", width)):
-        if dim < 2 or (dim & (dim - 1)) != 0:
-            raise ValueError(f"{dim_name} must be a power of 2 (>= 2), got {dim}.")
+def _validate_power_of_two(name: str, dim: int) -> None:
+    if dim < 2 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"{name} must be a power of 2 (>= 2), got {dim}.")
 
 
-def resize_2d_frame(frame: ImageFrame, size: tuple[int, int]) -> np.ndarray:
+def resize_2d_frame(
+    frame: ImageFrame,
+    size: tuple[int, int],
+    require_power_of_two: bool = True,
+) -> np.ndarray:
     """Resize a 2D grayscale or RGB/RGBA ImageFrame to (height, width)."""
     if frame.is_3d:
         raise NotImplementedError(
             f"Frame {frame.source_id!r} has 3D layout {frame.layout!r}; "
             "use a 3D pipeline or slice it into 2D frames first."
         )
-    _validate_power_of_two_size(size)
     height, width = size
+    if require_power_of_two:
+        _validate_power_of_two("height", height)
+        _validate_power_of_two("width", width)
 
     arr = np.asarray(frame.data)
     if arr.ndim == 3 and arr.shape[2] == 4:
-        arr = arr[:, :, :3]  # Drop alpha channel
+        arr = arr[:, :, :3]
 
     if arr.dtype != np.uint8:
         arr = np.clip(arr, 0, 255).astype(np.uint8)
 
     pil_img = Image.fromarray(arr)
-    # Pillow expects (width, height)
-    resized = pil_img.resize((width, height), Image.Resampling.BILINEAR)
+    resized = pil_img.resize((width, height), Image.Resampling.LANCZOS)
     return np.asarray(resized, dtype=np.uint8)
+
+
+def stretch_contrast_uint8(arr: np.ndarray) -> np.ndarray:
+    """Stretch dynamic range globally to [0, 255] while preserving color balance."""
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi <= lo:
+        return arr.copy()
+    scaled = (arr.astype(float) - lo) * (255.0 / (hi - lo))
+    return np.clip(np.round(scaled), 0, 255).astype(np.uint8)
 
 
 def quantize_uint8(channel: np.ndarray, num_bits: int) -> np.ndarray:
@@ -90,7 +106,30 @@ def quantize_uint8(channel: np.ndarray, num_bits: int) -> np.ndarray:
     ).astype(int)
 
 
-def _run_single_channel(
+def _extract_channels(
+    resized: np.ndarray,
+    config: ColorEdgeConfig,
+) -> dict[str, np.ndarray]:
+    work = stretch_contrast_uint8(resized) if config.contrast_stretch else resized
+    if work.ndim == 2:
+        return {"gray": quantize_uint8(work, config.num_intensity_bits)}
+    if config.color_mode == "luminance":
+        luma = (
+            0.2126 * work[:, :, 0]
+            + 0.7152 * work[:, :, 1]
+            + 0.0722 * work[:, :, 2]
+        )
+        return {"luminance": quantize_uint8(luma, config.num_intensity_bits)}
+    if config.color_mode == "rgb_or":
+        return {
+            "R": quantize_uint8(work[:, :, 0], config.num_intensity_bits),
+            "G": quantize_uint8(work[:, :, 1], config.num_intensity_bits),
+            "B": quantize_uint8(work[:, :, 2], config.num_intensity_bits),
+        }
+    raise ValueError(f"Unknown color_mode: {config.color_mode!r}")
+
+
+def _run_quantum_patch(
     quantized: np.ndarray,
     config: ColorEdgeConfig,
     seed_offset: int,
@@ -119,39 +158,102 @@ def _run_single_channel(
     raise ValueError(f"Unknown backend_mode: {config.backend_mode!r}")
 
 
+def classical_noncyclic_reference_edges(image: np.ndarray, threshold: int) -> np.ndarray:
+    """Classical darker-pixel reference without cyclic border wrap-around."""
+    arr = np.asarray(image, dtype=int)
+    height, width = arr.shape
+    edges = np.zeros_like(arr)
+
+    for y in range(height):
+        for x in range(width - 1):
+            cur, right = int(arr[y, x]), int(arr[y, x + 1])
+            if abs(right - cur) > threshold:
+                if cur > right:
+                    edges[y, x + 1] = 1
+                else:
+                    edges[y, x] = 1
+
+    for y in range(height - 1):
+        for x in range(width):
+            cur, down = int(arr[y, x]), int(arr[y + 1, x])
+            if abs(down - cur) > threshold:
+                if cur > down:
+                    edges[y + 1, x] = 1
+                else:
+                    edges[y, x] = 1
+
+    return edges
+
+
+def _run_tiled_channel(
+    quantized: np.ndarray,
+    tile_size: int,
+    config: ColorEdgeConfig,
+    seed_base: int,
+) -> np.ndarray:
+    """Slide overlapping T x T quantum tiles across a 2D channel, discarding 1-px seams."""
+    _validate_power_of_two("tile_size", tile_size)
+    if tile_size < 4:
+        raise ValueError(f"tile_size must be >= 4 for overlap trimming, got {tile_size}.")
+
+    height, width = quantized.shape
+    inner = tile_size - 2
+    n_tiles_y = math.ceil(height / inner)
+    n_tiles_x = math.ceil(width / inner)
+
+    pad_h = n_tiles_y * inner + 2
+    pad_w = n_tiles_x * inner + 2
+    padded = np.pad(
+        quantized,
+        ((1, pad_h - height - 1), (1, pad_w - width - 1)),
+        mode="edge",
+    )
+    stitched = np.zeros((n_tiles_y * inner, n_tiles_x * inner), dtype=int)
+
+    tile_idx = 0
+    for ty in range(n_tiles_y):
+        for tx in range(n_tiles_x):
+            y0, x0 = ty * inner, tx * inner
+            patch = padded[y0 : y0 + tile_size, x0 : x0 + tile_size]
+
+            # Exact mathematical shortcut: a patch cannot contain |Delta I| > T
+            if config.skip_flat_tiles and int(patch.max()) - int(patch.min()) <= config.threshold:
+                tile_idx += 1
+                continue
+
+            patch_edges = _run_quantum_patch(patch, config, seed_offset=seed_base + tile_idx)
+            stitched[y0 : y0 + inner, x0 : x0 + inner] = patch_edges[1:-1, 1:-1]
+            tile_idx += 1
+
+    return stitched[:height, :width]
+
+
 def run_color_edge_detection(
     frame: ImageFrame,
     config: ColorEdgeConfig = ColorEdgeConfig(),
 ) -> ColorEdgeResult:
     """Run quantum edge detection on a single 2D color or grayscale ImageFrame."""
-    resized = resize_2d_frame(frame, config.size)
-
-    if resized.ndim == 2:
-        channels = {"gray": quantize_uint8(resized, config.num_intensity_bits)}
-    elif config.color_mode == "luminance":
-        # Rec. 709 luminance projection
-        luma = (
-            0.2126 * resized[:, :, 0]
-            + 0.7152 * resized[:, :, 1]
-            + 0.0722 * resized[:, :, 2]
-        )
-        channels = {"luminance": quantize_uint8(luma, config.num_intensity_bits)}
-    elif config.color_mode == "rgb_or":
-        channels = {
-            "R": quantize_uint8(resized[:, :, 0], config.num_intensity_bits),
-            "G": quantize_uint8(resized[:, :, 1], config.num_intensity_bits),
-            "B": quantize_uint8(resized[:, :, 2], config.num_intensity_bits),
-        }
-    else:
-        raise ValueError(f"Unknown color_mode: {config.color_mode!r}")
+    tiled = config.tile_size is not None
+    resized = resize_2d_frame(frame, config.size, require_power_of_two=not tiled)
+    channels = _extract_channels(resized, config)
 
     channel_edges: dict[str, np.ndarray] = {}
     combined = np.zeros(config.size, dtype=int)
     reference = np.zeros(config.size, dtype=int)
 
     for idx, (name, q_img) in enumerate(channels.items()):
-        q_edges = _run_single_channel(q_img, config, seed_offset=idx * 10)
-        ref_edges = classical_reference_edges(q_img, threshold=config.threshold)
+        if tiled:
+            assert config.tile_size is not None
+            q_edges = _run_tiled_channel(
+                q_img, config.tile_size, config, seed_base=idx * 1000
+            )
+            ref_edges = classical_noncyclic_reference_edges(
+                q_img, threshold=config.threshold
+            )
+        else:
+            q_edges = _run_quantum_patch(q_img, config, seed_offset=idx * 10)
+            ref_edges = classical_reference_edges(q_img, threshold=config.threshold)
+
         channel_edges[name] = q_edges
         combined = np.bitwise_or(combined, q_edges)
         reference = np.bitwise_or(reference, ref_edges)
