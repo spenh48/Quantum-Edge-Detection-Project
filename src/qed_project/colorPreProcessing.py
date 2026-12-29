@@ -12,12 +12,13 @@ from typing import Literal
 import numpy as np
 from PIL import Image
 
+from qed_project.imageSources import ImageFrame, ImageSource
+
 from qed_project.pipeline import (
     classical_reference_edges,
     run_axis_separated_edge_detection,
     run_quantum_edge_detection,
 )
-from qed_project.imageSources import ImageFrame, ImageSource
 
 ColorMode = Literal["rgb_or", "luminance"]
 BackendMode = Literal["axis_separated", "unified"]

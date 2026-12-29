@@ -1,4 +1,5 @@
-"""Pluggable image source interfaces for 2D, 3D, and live CV inputs.
+"""
+Pluggable image source interfaces for 2D, 3D, and live CV inputs.
 
 All sources yield standardized ImageFrame objects so downstream quantum
 pipelines never depend on how or where frames are acquired.
@@ -9,7 +10,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from itertools import islice
-from typing import Any, Literal
+from types import TracebackType
+from typing import Any, Literal, Self
 
 import numpy as np
 import requests
@@ -66,12 +68,17 @@ class ImageSource(ABC):
         return items[0]
 
     def close(self) -> None:
-        """Release underlying connections or hardware handles (override if needed)."""
+        """Release underlyiSelfs or hardware handles (override if needed)."""
 
-    def __enter__(self) -> "ImageSource":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 
