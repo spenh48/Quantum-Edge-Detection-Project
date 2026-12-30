@@ -17,6 +17,8 @@ import numpy as np
 import requests
 from PIL import Image
 
+from pathlib import Path
+
 FrameLayout = Literal["HW", "HWC", "DHW", "DHWC"]
 
 
@@ -224,3 +226,93 @@ class ArrayImageSource(ImageSource):
                 source_id=f"{self.prefix}:{idx}",
                 metadata={"original_shape": arr.shape},
             )
+
+class MedMNIST3DSource(ImageSource):
+    """Stream real 8-bit 3D biomedical volumes from MedMNIST3D on Zenodo.
+
+    Supported datasets:
+        'organmnist3d'    (Abdominal CT organs)
+        'vesselmnist3d'   (3D intracranial blood vessel MRA)
+        'nodulemnist3d'   (Chest CT lung nodules)
+        'fracturemnist3d' (3D rib fracture CT)
+        'adrenalmnist3d'  (3D adrenal gland CT)
+        'synapsemnist3d'  (3D electron microscopy synapses)
+    """
+
+    ZENODO_BASE = "https://zenodo.org/records/10519652/files"
+    SUPPORTED_DATASETS = (
+        "organmnist3d",
+        "vesselmnist3d",
+        "nodulemnist3d",
+        "fracturemnist3d",
+        "adrenalmnist3d",
+        "synapsemnist3d",
+    )
+
+    def __init__(
+        self,
+        dataset: str = "vesselmnist3d",
+        split: Literal["train", "val", "test"] = "test",
+        size: Literal[28, 64] = 28,
+        offset: int = 0,
+        limit: int = 5,
+        cache_dir: str | Path | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        if dataset not in self.SUPPORTED_DATASETS:
+            raise ValueError(
+                f"Unsupported dataset {dataset!r}; choose from {self.SUPPORTED_DATASETS}."
+            )
+        if size not in (28, 64):
+            raise ValueError(f"size must be 28 or 64, got {size}.")
+        self.dataset = dataset
+        self.split = split
+        self.size = size
+        self.offset = offset
+        self.limit = limit
+        self.timeout = timeout
+        self.cache_dir = (
+            Path(cache_dir)
+            if cache_dir is not None
+            else Path.home() / ".cache" / "qed_project" / "medmnist3d"
+        )
+
+    def _ensure_downloaded(self) -> Path:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{self.dataset}.npz" if self.size == 28 else f"{self.dataset}_64.npz"
+        local_path = self.cache_dir / filename
+        if local_path.exists():
+            return local_path
+
+        url = f"{self.ZENODO_BASE}/{filename}?download=1"
+        print(f"Downloading {filename} from Zenodo to {local_path} ...")
+        resp = requests.get(url, stream=True, timeout=self.timeout)
+        resp.raise_for_status()
+        tmp_path = local_path.with_suffix(".tmp")
+        with tmp_path.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1 << 16):
+                if chunk:
+                    fh.write(chunk)
+        tmp_path.replace(local_path)
+        return local_path
+
+    def frames(self) -> Iterator[ImageFrame]:
+        npz_path = self._ensure_downloaded()
+        with np.load(npz_path) as data:
+            volumes = data[f"{self.split}_images"]
+            labels = data[f"{self.split}_labels"]
+
+            end = min(len(volumes), self.offset + self.limit)
+            for idx in range(self.offset, end):
+                vol = np.asarray(volumes[idx], dtype=np.uint8)
+                label_val = int(np.asarray(labels[idx]).squeeze())
+                yield ImageFrame(
+                    data=vol,
+                    layout="DHW",
+                    source_id=f"{self.dataset}_{self.size}[{self.split}:{idx}]",
+                    metadata={
+                        "label": label_val,
+                        "original_shape": vol.shape,
+                        "bit_depth": 8,
+                    },
+                )
