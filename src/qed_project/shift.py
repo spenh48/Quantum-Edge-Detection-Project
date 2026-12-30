@@ -11,9 +11,15 @@ import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister
 from qiskit.circuit import Qubit
 
+from qed_project.arithmetic import (
+    apply_decrement,
+    apply_increment,
+    build_abs_diff_circuit,
+)
 from qed_project.neqr import (
     append_neqr_oracle,
     build_directional_gradient_circuit,
+    build_neqr_oracle,
     infer_image_params,
 )
 from qed_project.threshold import build_threshold_circuit
@@ -109,9 +115,51 @@ def build_single_axis_edge_circuit(
     reencode_intensity: bool = True,
     compressed: bool = True,
 ) -> QuantumCircuit:
-    """Wire Steps 1–5 together for a single gradient direction ('x' or 'y')."""
+    """Wire Steps 1–5 together for a single gradient direction ('x' or 'y').
+
+    When reencode_intensity=False, uses the lean 2*q + 3 layout (eliminating
+    the separate grad register and reusing the clean AbsDiff carry qubit).
+    """
+    if direction not in ("x", "y"):
+        raise ValueError(f"direction must be 'x' or 'y', got {direction!r}.")
+
     arr = np.asarray(image)
     nx, ny, q = infer_image_params(arr, num_intensity_bits)
+
+    if not reencode_intensity:
+        x_reg = QuantumRegister(nx, "x")
+        y_reg = QuantumRegister(ny, "y")
+        i1 = QuantumRegister(q, "i1")
+        i2 = QuantumRegister(q, "i2")
+        sign = QuantumRegister(1, "sign")
+        anc = QuantumRegister(1, "anc")
+        output = QuantumRegister(1, "output")
+
+        qc = QuantumCircuit(
+            x_reg, y_reg, i1, i2, sign, anc, output,
+            name=f"Edge_{direction.upper()}",
+        )
+        shift_reg = x_reg if direction == "x" else y_reg
+        neqr_circ = build_neqr_oracle(arr, q, compressed=compressed)
+
+        qc.h(x_reg)
+        qc.h(y_reg)
+        qc.compose(neqr_circ, qubits=[*x_reg, *y_reg, *i1], inplace=True)
+
+        apply_increment(qc, shift_reg)
+        qc.compose(neqr_circ, qubits=[*x_reg, *y_reg, *i2], inplace=True)
+        apply_decrement(qc, shift_reg)
+
+        qc.compose(build_abs_diff_circuit(q), qubits=[*i1, *i2, sign[0], anc[0]], inplace=True)
+        qc.cx(sign[0], anc[0])
+        qc.ch(anc[0], sign[0])
+        apply_controlled_increment(qc, sign[0], shift_reg)
+        qc.compose(
+            build_threshold_circuit(q, threshold),
+            qubits=[*i2, sign[0], anc[0], output[0]],
+            inplace=True,
+        )
+        return qc
 
     x_reg = QuantumRegister(nx, "x")
     y_reg = QuantumRegister(ny, "y")
@@ -141,7 +189,7 @@ def build_single_axis_edge_circuit(
         arr,
         direction=direction,
         num_intensity_bits=q,
-        reencode_intensity=reencode_intensity,
+        reencode_intensity=True,
         compressed=compressed,
     ).to_gate(label=f"Shift_{direction.upper()}")
     qc.append(shift_gate, [*x_reg, *y_reg, *i1, sign[0], a[0]])

@@ -316,3 +316,87 @@ class MedMNIST3DSource(ImageSource):
                         "bit_depth": 8,
                     },
                 )
+
+class NASAImageSource(ImageSource):
+    """Stream astronomy/space images from the public NASA Image Library API."""
+
+    API_URL = "https://images-api.nasa.gov/search"
+
+    def __init__(
+        self,
+        query: str = "James Webb nebula",
+        limit: int = 3,
+        page: int = 1,
+        timeout: float = 25.0,
+    ) -> None:
+        self.query = query
+        self.limit = limit
+        self.page = page
+        self.timeout = timeout
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "qed-project/0.1"})
+
+    def _pick_image_url(self, item: dict[str, Any]) -> str | None:
+        preview_url: str | None = None
+        for link in item.get("links", []):
+            if link.get("render") == "image" and link.get("href"):
+                preview_url = str(link["href"])
+                break
+
+        manifest_url = item.get("href")
+        if manifest_url:
+            try:
+                manifest = self._session.get(manifest_url, timeout=self.timeout).json()
+                for suffix in ("~medium.jpg", "~small.jpg", "~large.jpg"):
+                    for url in manifest:
+                        if isinstance(url, str) and url.lower().endswith(suffix):
+                            return url.replace("http://", "https://", 1)
+            except Exception:
+                pass
+
+        return preview_url.replace("http://", "https://", 1) if preview_url else None
+
+    def frames(self) -> Iterator[ImageFrame]:
+        resp = self._session.get(
+            self.API_URL,
+            params={
+                "q": self.query,
+                "media_type": "image",
+                "page": self.page,
+                "page_size": max(self.limit * 2, 10),
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("collection", {}).get("items", [])
+
+        yielded = 0
+        for item in items:
+            if yielded >= self.limit:
+                break
+            img_url = self._pick_image_url(item)
+            if img_url is None:
+                continue
+
+            img_resp = self._session.get(img_url, timeout=self.timeout)
+            img_resp.raise_for_status()
+            pil_img = Image.open(BytesIO(img_resp.content)).convert("RGB")
+            arr = np.asarray(pil_img, dtype=np.uint8)
+
+            meta = item.get("data", [{}])[0]
+            nasa_id = meta.get("nasa_id", f"nasa:{yielded}")
+            yield ImageFrame(
+                data=arr,
+                layout="HWC",
+                source_id=f"nasa:{nasa_id}",
+                metadata={
+                    "title": meta.get("title", ""),
+                    "date_created": meta.get("date_created", ""),
+                    "original_shape": arr.shape,
+                    "url": img_url,
+                },
+            )
+            yielded += 1
+
+    def close(self) -> None:
+        self._session.close()

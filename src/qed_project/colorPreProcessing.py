@@ -12,7 +12,7 @@ from itertools import islice
 from typing import Literal
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from qed_project.imageSources import ImageFrame, ImageSource
 from qed_project.pipeline import (
@@ -40,7 +40,7 @@ class ColorEdgeConfig:
     contrast_stretch: bool = True
     tile_size: int | None = None      # Set e.g. 16 to tile larger images seamlessly
     skip_flat_tiles: bool = True      # Exact shortcut: skip tiles with max - min <= T
-
+    blur_radius: float = 0.0
 
 @dataclass(frozen=True)
 class ColorEdgeResult:
@@ -63,6 +63,7 @@ def resize_2d_frame(
     frame: ImageFrame,
     size: tuple[int, int],
     require_power_of_two: bool = True,
+    blur_radius: float = 0.0,
 ) -> np.ndarray:
     """Resize a 2D grayscale or RGB/RGBA ImageFrame to (height, width)."""
     if frame.is_3d:
@@ -83,6 +84,9 @@ def resize_2d_frame(
         arr = np.clip(arr, 0, 255).astype(np.uint8)
 
     pil_img = Image.fromarray(arr)
+    if blur_radius > 0:
+        pil_img = pil_img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+
     resized = pil_img.resize((width, height), Image.Resampling.LANCZOS)
     return np.asarray(resized, dtype=np.uint8)
 
@@ -234,7 +238,12 @@ def run_color_edge_detection(
 ) -> ColorEdgeResult:
     """Run quantum edge detection on a single 2D color or grayscale ImageFrame."""
     tiled = config.tile_size is not None
-    resized = resize_2d_frame(frame, config.size, require_power_of_two=not tiled)
+    resized = resize_2d_frame(
+        frame,
+        config.size,
+        require_power_of_two=not tiled,
+        blur_radius=config.blur_radius,
+    )
     channels = _extract_channels(resized, config)
 
     channel_edges: dict[str, np.ndarray] = {}
