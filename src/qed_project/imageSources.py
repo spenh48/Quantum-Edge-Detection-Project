@@ -400,3 +400,55 @@ class NASAImageSource(ImageSource):
 
     def close(self) -> None:
         self._session.close()
+
+class OpenCVCameraSource(ImageSource):
+    """Stream live RGB frames from a local webcam or USB camera via OpenCV."""
+
+    def __init__(
+        self,
+        device_index: int = 0,
+        flip_horizontal: bool = True,
+        width: int | None = 640,
+        height: int | None = 480,
+        use_dshow: bool = False,
+    ) -> None:
+        import cv2
+
+        self._cv2 = cv2
+        self.device_index = device_index
+        self.flip_horizontal = flip_horizontal
+
+        backend = cv2.CAP_DSHOW if use_dshow else cv2.CAP_ANY
+        self._cap = cv2.VideoCapture(device_index, backend)
+        if not self._cap.isOpened():
+            raise RuntimeError(
+                f"Could not open camera at device_index={device_index} "
+                f"(use_dshow={use_dshow})."
+            )
+        # Keep capture buffer minimal so frames stay fresh during Aer simulation
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if width is not None:
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        if height is not None:
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+
+    def frames(self) -> Iterator[ImageFrame]:
+        idx = 0
+        while self._cap.isOpened():
+            ok, bgr = self._cap.read()
+            if not ok:
+                break
+            if self.flip_horizontal:
+                bgr = self._cv2.flip(bgr, 1)
+            rgb = self._cv2.cvtColor(bgr, self._cv2.COLOR_BGR2RGB)
+            yield ImageFrame(
+                data=rgb,
+                layout="HWC",
+                source_id=f"cam{self.device_index}:{idx}",
+                metadata={"original_shape": rgb.shape, "frame_index": idx},
+            )
+            idx += 1
+
+    def close(self) -> None:
+        if self._cap.isOpened():
+            self._cap.release()
